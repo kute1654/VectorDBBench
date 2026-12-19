@@ -91,6 +91,7 @@ DB_TO_ICON.update(
         DB.VolcMySQL: DB_TO_ICON[DB.MemoryDB],
         # doris.apache.org logo.svg often fails to load in the browser
         DB.Doris: DB_TO_ICON[DB.Clickhouse],
+        DB.MyScale: DB_TO_ICON[DB.Clickhouse],
     }
 )
 

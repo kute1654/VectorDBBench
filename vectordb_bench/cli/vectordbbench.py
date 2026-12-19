@@ -7,6 +7,7 @@ from ..backend.clients.lakebase_vector.cli import LakebaseANN
 from ..backend.clients.aws_opensearch.cli import AWSOpenSearch
 from ..backend.clients.chroma.cli import Chroma
 from ..backend.clients.clickhouse.cli import Clickhouse
+from ..backend.clients.myscale.cli import MyScale
 from ..backend.clients.cockroachdb.cli import CockroachDB as CockroachDBCli
 from ..backend.clients.doris.cli import Doris
 from ..backend.clients.elastic_cloud.cli import (
@@ -98,6 +99,7 @@ cli.add_command(MariaDBHNSW)
 cli.add_command(TiDB)
 cli.add_command(CockroachDBCli)
 cli.add_command(Clickhouse)
+cli.add_command(MyScale)
 cli.add_command(Vespa)
 cli.add_command(LanceDB)
 cli.add_command(LanceDBAutoIndex)

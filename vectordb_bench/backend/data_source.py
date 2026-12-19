@@ -291,6 +291,18 @@ class HuggingFaceReader(DatasetReader):
         local_ds_root.mkdir(parents=True, exist_ok=True)
         resolved = {}
         for file in files:
+            # Prefer an already-populated local HF cache snapshot (avoids network/metadata calls).
+            if revision:
+                cached = (
+                    local_ds_root
+                    / f"datasets--{dataset.replace('/', '--')}"
+                    / "snapshots"
+                    / revision
+                    / file
+                )
+                if cached.is_file():
+                    resolved[file] = cached
+                    continue
             try:
                 resolved[file] = pathlib.Path(
                     hf_hub_download(

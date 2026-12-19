@@ -56,6 +56,7 @@ class DB(Enum):
     TiDB = "TiDB"
     CockroachDB = "CockroachDB"
     Clickhouse = "Clickhouse"
+    MyScale = "MyScale"
     Vespa = "Vespa"
     LanceDB = "LanceDB"
     OceanBase = "OceanBase"
@@ -191,6 +192,11 @@ class DB(Enum):
             from .clickhouse.clickhouse import Clickhouse
 
             return Clickhouse
+
+        if self == DB.MyScale:
+            from .myscale.myscale import MyScale
+
+            return MyScale
 
         if self == DB.AlloyDB:
             from .alloydb.alloydb import AlloyDB
@@ -455,6 +461,11 @@ class DB(Enum):
 
             return ClickhouseConfig
 
+        if self == DB.MyScale:
+            from .myscale.config import MyScaleConfig
+
+            return MyScaleConfig
+
         if self == DB.AlloyDB:
             from .alloydb.config import AlloyDBConfig
 
@@ -685,6 +696,11 @@ class DB(Enum):
             from .clickhouse.config import ClickhouseHNSWConfig
 
             return ClickhouseHNSWConfig
+
+        if self == DB.MyScale:
+            from .myscale.config import MyScaleHNSWConfig
+
+            return MyScaleHNSWConfig
 
         if self == DB.PgVectorScale:
             from .pgvectorscale.config import _pgvectorscale_case_config
