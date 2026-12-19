@@ -95,7 +95,11 @@ def collect_plan_cache_stats(
           AND current_database = %(database)s
           AND event_time_microseconds >= fromUnixTimestamp64Micro(%(t0)s)
           AND event_time_microseconds <= fromUnixTimestamp64Micro(%(t1)s)
-          AND positionCaseInsensitive(query, 'distance(') > 0
+          AND (
+              positionCaseInsensitive(query, 'distance(') > 0
+              OR positionCaseInsensitive(query, 'TextSearch(') > 0
+              OR positionCaseInsensitive(query, 'HybridSearch(') > 0
+          )
         """
         # Narrow the event-sum window to the actual search queries so bulk load /
         # optimize DML before search does not pollute version-advance counters.

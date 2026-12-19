@@ -8,6 +8,13 @@ from . import log_util
 env = environs.Env()
 env.read_env(path=".env", recurse=False)
 
+_PROJECT_DIR = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _resolve_project_path(value):
+    path = pathlib.Path(value)
+    return path if path.is_absolute() else (_PROJECT_DIR / path).resolve()
+
 
 class config:
     ALIYUN_OSS_URL = "assets.zilliz.com.cn/benchmark/"
@@ -21,7 +28,10 @@ class config:
 
     DEFAULT_DATASET_URL = env.str("DEFAULT_DATASET_URL", AWS_S3_URL)
     DATASET_SOURCE = env.str("DATASET_SOURCE", "S3")  # Options "S3", "AliyunOSS", or "IR_DATASETS"
-    DATASET_LOCAL_DIR = env.path("DATASET_LOCAL_DIR", "/tmp/vectordb_bench/dataset")
+    _WORKSPACE_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
+    DATASET_LOCAL_DIR = _resolve_project_path(
+        env.path("DATASET_LOCAL_DIR", str(_WORKSPACE_DIR / "datasets" / "vectordb_bench"))
+    )
     LOAD_CONCURRENCY = env.int("LOAD_CONCURRENCY", 0)  # 0 = cpu_count
     TIME_PER_BATCH = 1  # 1s. for streaming insertion.
     MAX_INSERT_RETRY = 5
@@ -41,9 +51,11 @@ class config:
     CLOUD_INSERT_READINESS_TIMEOUT = env.float("CLOUD_INSERT_READINESS_TIMEOUT", None)
     CLOUD_INSERT_READINESS_POLL_INTERVAL = env.float("CLOUD_INSERT_READINESS_POLL_INTERVAL", 5.0)
 
-    RESULTS_LOCAL_DIR = env.path(
-        "RESULTS_LOCAL_DIR",
-        pathlib.Path(__file__).parent.joinpath("results"),
+    RESULTS_LOCAL_DIR = _resolve_project_path(
+        env.path(
+            "RESULTS_LOCAL_DIR",
+            str(_WORKSPACE_DIR / "results" / "VectorDBBench"),
+        )
     )
     CONFIG_LOCAL_DIR = env.path(
         "CONFIG_LOCAL_DIR",

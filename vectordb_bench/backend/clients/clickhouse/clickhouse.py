@@ -146,7 +146,10 @@ class Clickhouse(VectorDB):
             raise e from None
 
     def optimize(self, data_size: int | None = None):
-        pass
+        assert self.conn is not None, "Connection is not initialized"
+        self.conn.command(
+            f"OPTIMIZE TABLE {self.db_config['database']}.{self.table_name} FINAL"
+        )
 
     def _post_insert(self):
         pass

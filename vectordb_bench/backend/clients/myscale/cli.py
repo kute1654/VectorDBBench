@@ -1,6 +1,6 @@
 import json
 import logging
-from typing import Annotated, TypedDict, Unpack
+from typing import Annotated, Any, TypedDict, Unpack
 
 import click
 from pydantic import SecretStr
@@ -13,7 +13,7 @@ from ....cli.cli import (
     run,
 )
 from .. import DB
-from .config import MyScaleHNSWConfig
+from .config import MyScaleFtsConfig, MyScaleHNSWConfig
 
 
 class MyScaleTypedDict(TypedDict):
@@ -142,14 +142,66 @@ class MyScaleTypedDict(TypedDict):
             help="Optional JSON path for the collected plan-cache statistics",
         ),
     ]
+    fts_params: Annotated[
+        str,
+        click.option(
+            "--fts-params",
+            type=str,
+            default="{}",
+            show_default=True,
+            help="JSON MyScale FTS index parameters, e.g. '{\"text\":{\"tokenizer\":{\"type\":\"default\"}}}'",
+        ),
+    ]
 
 
-class MyScaleHNSWTypedDict(CommonTypedDict, MyScaleTypedDict, HNSWFlavor2): ...
+def _parse_fts_params(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise click.BadParameter(f"--fts-params must be valid JSON object: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise click.BadParameter("--fts-params must be a JSON object keyed by column name")
+    return parsed
 
 
-@cli.command()
-@click_parameter_decorators_from_typed_dict(MyScaleHNSWTypedDict)
-def MyScale(**parameters: Unpack[MyScaleHNSWTypedDict]):
+def _cache_kwargs(parameters: dict[str, Any]) -> dict[str, bool]:
+    return {
+        "enable_query_plan_cache": parameters.get("enable_query_plan_cache", False),
+        "enable_vector_rewrite": parameters.get("enable_vector_rewrite", False),
+        "only_cache_query_tree": parameters.get("only_cache_query_tree", False),
+        "query_plan_cache_only_vector": parameters.get("query_plan_cache_only_vector", False),
+        "query_plan_cache_data_version_check": parameters.get(
+            "query_plan_cache_data_version_check", True
+        ),
+        "query_plan_cache_single_flight_refresh": parameters.get(
+            "query_plan_cache_single_flight_refresh", True
+        ),
+        "use_query_cache": parameters.get("use_query_cache", False),
+    }
+
+
+def _build_case_config(parameters: dict[str, Any]):
+    if parameters.get("case_type") == "FTSBm25Performance":
+        return MyScaleFtsConfig(
+            fts_params=_parse_fts_params(parameters.get("fts_params")),
+            create_index_before_load=parameters.get("create_index_before_load", False),
+            create_index_after_load=not parameters.get("create_index_before_load", False),
+            **_cache_kwargs(parameters),
+        )
+    return MyScaleHNSWConfig(
+        M=parameters.get("m"),
+        efConstruction=parameters.get("ef_construction"),
+        ef=parameters.get("ef_runtime"),
+        index_type=str(parameters.get("index_type", "HNSWFLAT")).upper(),
+        create_index_before_load=parameters.get("create_index_before_load", False),
+        create_index_after_load=not parameters.get("create_index_before_load", False),
+        **_cache_kwargs(parameters),
+    )
+
+
+def _run_my_scale_command(parameters: dict[str, Any]):
     from .config import MyScaleConfig
     from .stats import (
         attach_global_advance_delta,
@@ -180,23 +232,7 @@ def MyScale(**parameters: Unpack[MyScaleHNSWTypedDict]):
     run(
         db=DB.MyScale,
         db_config=db_config,
-        db_case_config=MyScaleHNSWConfig(
-            M=parameters["m"],
-            efConstruction=parameters["ef_construction"],
-            ef=parameters["ef_runtime"],
-            index_type=parameters["index_type"].upper(),
-            create_index_before_load=parameters["create_index_before_load"],
-            create_index_after_load=not parameters["create_index_before_load"],
-            enable_query_plan_cache=parameters.get("enable_query_plan_cache", False),
-            enable_vector_rewrite=parameters.get("enable_vector_rewrite", False),
-            only_cache_query_tree=parameters.get("only_cache_query_tree", False),
-            query_plan_cache_only_vector=parameters.get("query_plan_cache_only_vector", False),
-            query_plan_cache_data_version_check=parameters.get(
-                "query_plan_cache_data_version_check", True),
-            query_plan_cache_single_flight_refresh=parameters.get(
-                "query_plan_cache_single_flight_refresh", True),
-            use_query_cache=parameters.get("use_query_cache", False),
-        ),
+        db_case_config=_build_case_config(parameters),
         **parameters,
     )
 
@@ -205,7 +241,8 @@ def MyScale(**parameters: Unpack[MyScaleHNSWTypedDict]):
             stats = collect_plan_cache_stats(db_config.to_dict(), start_us)
             if events_before is not None:
                 attach_global_advance_delta(
-                    stats, events_before, snapshot_global_events(db_config.to_dict()))
+                    stats, events_before, snapshot_global_events(db_config.to_dict())
+                )
             stats["settings"] = {
                 k: parameters.get(k)
                 for k in (
@@ -225,3 +262,25 @@ def MyScale(**parameters: Unpack[MyScaleHNSWTypedDict]):
                 write_stats_json(stats, parameters["plan_cache_stats_out"])
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).warning("Failed to collect plan-cache stats: %s", exc)
+
+
+class MyScaleHNSWTypedDict(CommonTypedDict, MyScaleTypedDict, HNSWFlavor2): ...
+
+
+@cli.command()
+@click_parameter_decorators_from_typed_dict(MyScaleHNSWTypedDict)
+def MyScale(**parameters: Unpack[MyScaleHNSWTypedDict]):
+    _run_my_scale_command(parameters)
+
+
+class MyScaleFTSTypedDict(CommonTypedDict, MyScaleTypedDict):
+    """TypedDict for MyScale full-text search command parameters."""
+
+
+@cli.command()
+@click_parameter_decorators_from_typed_dict(MyScaleFTSTypedDict)
+def MyScaleFTS(**parameters: Unpack[MyScaleFTSTypedDict]):
+    """Run full-text search (Tantivy BM25) benchmark on MyScale."""
+    if parameters.get("case_type") == "Performance1536D50K":
+        parameters["case_type"] = "FTSBm25Performance"
+    _run_my_scale_command(parameters)

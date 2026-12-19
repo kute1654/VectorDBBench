@@ -698,6 +698,10 @@ class DB(Enum):
             return ClickhouseHNSWConfig
 
         if self == DB.MyScale:
+            if index_type == IndexType.FTS:
+                from .myscale.config import MyScaleFtsConfig
+
+                return MyScaleFtsConfig
             from .myscale.config import MyScaleHNSWConfig
 
             return MyScaleHNSWConfig
