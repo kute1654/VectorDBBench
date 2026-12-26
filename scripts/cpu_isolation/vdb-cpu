@@ -1,0 +1,366 @@
+#!/usr/bin/python3 -I
+"""Host-only CPU partitions for VectorDBBench. Python 3.8+, systemd, cgroup v2."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+
+CG = Path('/sys/fs/cgroup')
+CPU = Path('/sys/devices/system/cpu')
+BIN = Path('/usr/local/sbin/vdb-cpu')
+UNITS = Path('/etc/systemd/system')
+SERVICE = 'vdb-cpu.service'
+DB = 'vdbbench.slice'
+MARK = '# managed by vdb-cpu v1'
+os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+
+
+def require(ok, msg):
+    if not ok:
+        raise RuntimeError(msg)
+
+
+def read(path):
+    return path.read_text().strip()
+
+
+def run(*args):
+    return sp.check_output(args, text=True).strip()
+
+
+def cpus(s):
+    out = set()
+    for part in s.split(',') if s else []:
+        pair = list(map(int, part.split('-')))
+        require(1 <= len(pair) <= 2 and 0 <= pair[0] <= pair[-1] < 8192, 'CPU 列表错误')
+        out.update(range(pair[0], pair[-1]+1))
+    return out
+
+
+def fmt(mask):
+    ranges = []
+    for n in sorted(mask):
+        if ranges and n == ranges[-1][1]+1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    return ','.join(str(a) if a == b else f'{a}-{b}' for a,b in ranges)
+
+
+def plan(cores='0-15'):
+    base = cpus(cores)
+    require(len(base) == 16 and max(base) < 32, '--cores 需要 16 个 0-31 之间的物理核编号')
+    return {DB: fmt(base | {i+32 for i in base})}
+
+
+def describe(groups):
+    base = sorted(i for i in cpus(groups[DB]) if i < 32)
+    print('实验容器', groups[DB], '共享 CPU', fmt(shared(groups)))
+    allocation = Path(__file__).with_name('allocation.json')
+    if not allocation.exists():
+        print('容器内分配由 pin layout 确认')
+        return
+    split = int(json.loads(read(allocation))['db_cores'])
+    require(1 <= split < len(base), '无效的数据库核数')
+    for role, ids in [('数据库', base[:split]), ('压测客户端', base[split:])]:
+        print(role, fmt(ids + [i+32 for i in ids]))
+
+
+def shared(groups):
+    return set(range(64)).difference(*(cpus(v) for v in groups.values()))
+
+
+def topology():
+    require(cpus(read(CPU/'online')) == set(range(64)), '要求 CPU 0-63 全部在线')
+    for i in range(64):
+        siblings = read(CPU/f'cpu{i}/topology/thread_siblings_list')
+        require(cpus(siblings) == {i % 32, i % 32 + 32}, f'CPU {i} SMT 拓扑不符')
+
+
+def host():
+    require(os.geteuid() == 0, '请用 sudo 在宿主机执行')
+    require(read(Path('/proc/1/comm')) == 'systemd' and not Path('/.dockerenv').exists()
+            and run('systemd-detect-virt', '--version').startswith('systemd'),
+            '需要 systemd 宿主机，不能在 Docker 内执行')
+    require(sp.run(['systemd-detect-virt', '--container', '--quiet']).returncode == 1,
+            '检测到容器或无法确认宿主机')
+    require('cpuset' in read(CG/'cgroup.controllers').split() and os.access(CG, os.W_OK),
+            '需要可写的 cgroup v2 和 cpuset 控制器')
+
+
+def children(path):
+    return [p for p in path.iterdir() if p.is_dir()]
+
+
+def check_slice(name):
+    # systemd can load a slice without a unit file. LoadState alone is ambiguous.
+    keys = ('LoadState', 'ActiveState', 'FragmentPath', 'DropInPaths', 'Transient')
+    raw = run('systemctl', 'show', '--all', '--property=' + ','.join(keys), name)
+    props = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line)
+    require(all(k in props for k in keys), f'无法确认 {name} 的状态，systemctl 返回 {raw!r}')
+    path = CG/name
+    require(not path.exists() and props['LoadState'] in ('not-found', 'loaded')
+            and props['ActiveState'] == 'inactive' and props['Transient'] == 'no'
+            and not props['FragmentPath'] and not props['DropInPaths'],
+            f'{name} 存在配置或运行状态冲突，cgroup={path.exists()}，{props}。'
+            f'请核对 sudo systemctl status {name} 和 sudo systemctl cat {name}')
+    if props['LoadState'] == 'loaded':
+        print(f'{name} 未激活，无单元文件、附加配置或 cgroup，允许创建')
+
+
+def preflight(groups):
+    topology()
+    require(run('docker', '-H', 'unix:///var/run/docker.sock', 'info', '--format',
+                '{{.CgroupDriver}}/{{.CgroupVersion}}') == 'systemd/2',
+            '需要本机 Docker，cgroup driver=systemd，version=2')
+    for name in groups:
+        check_slice(name)
+    for p in [BIN, UNITS/SERVICE, *(UNITS/n for n in groups)]:
+        require(not os.path.lexists(p), f'拒绝覆盖 {p}')
+    conflicts(groups)
+    print('预检通过。将限制宿主机其他普通任务到 CPU', fmt(shared(groups)))
+
+
+def conflicts(groups):
+    free = shared(groups)
+    require(cpus(read(CG/'cpuset.cpus.effective')) == set(range(64)),
+            '根分区已有 CPU 限制，请先核对')
+    reserved = set(range(64)) - free
+    collisions = [(p, mask) for p, mask in pinned() if mask & reserved]
+    require(not collisions, '已有显式绑核与实验区重叠，运行 sudo ./vdb-cpu check --cores auto 选择其他核\n'
+            + '\n'.join(f'{p} CPU={fmt(mask)}' for p, mask in collisions))
+
+
+def pinned():
+    def on_error(err):
+        if not isinstance(err, FileNotFoundError):
+            raise err
+    for root, dirs, files in os.walk(CG, onerror=on_error):
+        if root == str(CG):
+            dirs[:] = [d for d in dirs if d != DB]
+            continue
+        if 'cpuset.cpus' not in files:
+            continue
+        try:
+            path = Path(root)
+            mask = cpus(read(path/'cpuset.cpus'))
+            # A full mask in a nested scope imposes no placement restriction.
+            if mask and (path.parent == CG or mask != set(range(64))):
+                yield path, mask
+        except FileNotFoundError:
+            pass
+
+
+def choose():
+    available = set(range(32))
+    for path, mask in pinned():
+        print('避开', path, 'CPU=' + fmt(mask))
+        available.difference_update(i % 32 for i in mask)
+    require(len(available) >= 16,
+            f'未被显式绑定的完整物理核仅有 {len(available)} 个，请协调资源，未修改任何容器')
+    # Prefer one contiguous half and minimize fragmentation otherwise.
+    for start in (0, 16, *range(1, 16)):
+        block = set(range(start, start+16))
+        if block <= available:
+            return plan(fmt(block))
+    return plan(fmt(sorted(available)[:16]))
+
+
+def audit(groups):
+    topology()
+    free = shared(groups)
+    require(cpus(read(CG/'cpuset.cpus.effective')) == free, '根分区有效 CPU 不符')
+    for name, mask in groups.items():
+        p = CG/name
+        require(read(p/'cpuset.cpus.partition') == 'root' and
+                cpus(read(p/'cpuset.cpus.effective')) == cpus(mask), f'{name} 分区无效')
+        print(name, mask, 'root', '子组', [x.name for x in children(p)])
+    for p in children(CG):
+        if p.name not in groups and (p/'cpuset.cpus.effective').exists():
+            require(cpus(read(p/'cpuset.cpus.effective')) <= free, f'{p} 与独占核重叠')
+    print('共享 CPU', fmt(free))
+
+
+def empty(p):
+    require('populated 0' in read(p/'cgroup.events').splitlines() and not children(p),
+            f'{p} 有任务或子组，请先停止对应容器或 scope')
+
+
+def activate(groups):
+    topology()
+    conflicts(groups)
+    changed = []
+    try:
+        for name, mask in groups.items():
+            p = CG/name
+            empty(p)
+            part = p/'cpuset.cpus.partition'
+            require(read(part) == 'member' and cpus(read(p/'cpuset.cpus')) == cpus(mask),
+                    f'{name} 初始状态不符')
+            part.write_text('root\n')
+            changed.append(part)
+        audit(groups)
+    except BaseException:
+        for part in reversed(changed):
+            part.write_text('member\n')
+        raise
+
+
+def release(groups):
+    paths = [CG/n for n in groups if (CG/n).exists()]
+    for p in paths:
+        empty(p)
+    for p in reversed(paths):
+        part = p/'cpuset.cpus.partition'
+        if part.exists() and read(part) != 'member':
+            part.write_text('member\n')
+            require(read(part) == 'member', f'{p} 释放失败')
+
+
+def units(groups):
+    data = {n: f"""{MARK}
+[Unit]
+Description=VectorDBBench CPU pool {n}
+[Slice]
+AllowedCPUs={mask}
+""" for n, mask in groups.items()}
+    names = ' '.join(groups)
+    data[SERVICE] = f"""{MARK}
+[Unit]
+Description=Reserve VectorDBBench CPUs
+Requires={names}
+After={names} local-fs.target
+Before=docker.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={BIN} _up
+ExecStop={BIN} _down
+[Install]
+WantedBy=multi-user.target
+"""
+    return data
+
+
+def write_new(path, data, mode):
+    with path.open('xb') as f:
+        f.write(data)
+        os.fchmod(f.fileno(), mode)
+
+
+def install(groups):
+    preflight(groups)
+    written = []
+    try:
+        for path, data, mode in [(BIN, Path(__file__).read_bytes(), 0o755)] + [
+                (UNITS/n, s.encode(), 0o644) for n, s in units(groups).items()]:
+            write_new(path, data, mode)
+            written.append(path)
+        run('systemctl', 'daemon-reload')
+        run('systemctl', 'start', SERVICE)
+        audit(groups)
+        run('systemctl', 'enable', SERVICE)
+    except BaseException:
+        if UNITS/SERVICE in written:
+            teardown(groups)
+        else:
+            for path in reversed(written):
+                path.unlink()
+        raise
+    print('已启用并设置开机恢复。启动实验容器后执行 sudo vdb-cpu verify 容器名')
+
+
+def installed():
+    lines = (UNITS/DB).read_text().splitlines()
+    masks = [line.split('=', 1)[1] for line in lines if line.startswith('AllowedCPUs=')]
+    require(len(masks) == 1, '无法读取已安装的 CPU 掩码')
+    groups = plan(fmt(cpus(masks[0]) & set(range(32))))
+    for name, expected in units(groups).items():
+        require((UNITS/name).read_text() == expected, f'{name} 配置有改动，请人工核对')
+    return groups
+
+
+def teardown(groups):
+    for name in groups:
+        if (CG/name).exists():
+            empty(CG/name)
+    run('systemctl', 'stop', SERVICE)
+    run('systemctl', 'disable', SERVICE)
+    release(groups)
+    for name in groups:
+        if (CG/name).exists():
+            run('systemctl', 'stop', name)
+    for name in units(groups):
+        (UNITS/name).unlink()
+    BIN.unlink()
+    run('systemctl', 'daemon-reload')
+    print('已解除分区并移除自启动，未删除任何容器或数据。')
+
+
+def verify(groups, container):
+    audit(groups)
+    obj = json.loads(run('docker', '-H', 'unix:///var/run/docker.sock',
+                         'inspect', '--type=container', '--', container))[0]
+    pid = obj['State']['Pid']
+    require(pid > 0, '容器未运行')
+    scope = 'docker-' + obj['Id'] + '.scope'
+    path = CG/DB/scope
+    require(set(children(CG/DB)) == {path} and
+            f'0::/{DB}/{scope}' in read(Path(f'/proc/{pid}/cgroup')).splitlines(),
+            '实验分区有其他子组，或容器不在目标分区')
+    require(cpus(read(path/'cpuset.cpus.effective')) == cpus(groups[DB]), '容器 CPU 不符')
+    require(read(path/'memory.max') == str(96 * 2**30), '受控实验容器需要 --memory=96g')
+    for p in (CG/DB, path):
+        if (p/'cpu.max').exists():
+            require(read(p/'cpu.max').split()[0] == 'max', f'{p} 有额外 CPU 配额')
+    actual = run('systemd-run', '--quiet', '--wait', '--pipe', '--slice=system.slice',
+                 '/usr/bin/python3', '-I', '-c',
+                 'import os;print(",".join(map(str,sorted(os.sched_getaffinity(0)))))')
+    require(bool(actual) and cpus(actual) <= shared(groups), '普通服务可进入保留核')
+    print('通过，实验容器', obj['Id'][:12], '普通服务探针 CPU', actual)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['plan','check','install','status','verify','remove','_up','_down'])
+    parser.add_argument('container', nargs='?')
+    parser.add_argument('--cores', help='物理核编号，例如 16-31，check 支持 auto')
+    a = parser.parse_args()
+    require(not a.cores or a.action in ('plan','check','install'), '此操作读取已安装的核配置')
+    require(a.cores != 'auto' or a.action == 'check', '仅 check 可用 auto，安装请指定已核对的编号')
+    require((a.action == 'verify') == bool(a.container), '仅 verify 需要容器名')
+    if a.action == 'plan':
+        topology()
+        describe(plan(a.cores or '0-15'))
+        return
+    host()
+    if a.action in ('_up', '_down'):
+        require(Path(__file__).resolve() == BIN, '内部参数不符')
+        groups = installed()
+        return (activate if a.action == '_up' else release)(groups)
+    with open('/run/vdb-cpu.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if a.action == 'check':
+            groups = choose() if a.cores == 'auto' else plan(a.cores or '0-15')
+            preflight(groups)
+            describe(groups)
+            base = fmt(cpus(groups[DB]) & set(range(32)))
+            print('核对后安装命令：sudo ./vdb-cpu install --cores ' + base)
+        elif a.action == 'install':
+            install(plan(a.cores or '0-15'))
+        elif a.action == 'remove':
+            teardown(installed())
+        elif a.action == 'verify':
+            verify(installed(), a.container)
+        else:
+            audit(installed())
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, sp.CalledProcessError) as error:
+        sys.exit(f'失败：{error}')

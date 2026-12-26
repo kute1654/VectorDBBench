@@ -1,0 +1,10 @@
+{
+  "db_cores": 9,
+  "client_cores": 7,
+  "peak_db_cores_by_engine": {
+    "ck": 10,
+    "ms": 9,
+    "msdb": 9
+  },
+  "reference": "Cohere 100k, 16 workers, M16, ef_c100, ef_search100"
+}

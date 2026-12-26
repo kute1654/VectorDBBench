@@ -1,0 +1,48 @@
+#!/usr/bin/python3 -I
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def layout():
+    default_path = Path(__file__).with_name('allocation.json')
+    configured = os.environ.get('VDB_DB_CORES')
+    if configured is None:
+        configured = json.loads(default_path.read_text())['db_cores'] if default_path.exists() else 12
+    db_cores = int(configured)
+    if not 1 <= db_cores <= 15:
+        sys.exit('VDB_DB_CORES 须为 1 到 15 之间的整数')
+
+    mask = set()
+    for part in Path('/sys/fs/cgroup/cpuset.cpus.effective').read_text().strip().split(','):
+        pair = list(map(int, part.split('-')))
+        mask.update(range(pair[0], pair[-1]+1))
+    base = sorted(mask & set(range(32)))
+    if len(base) != 16 or mask != set(base + [i+32 for i in base]):
+        sys.exit('当前容器没有分配到 16 个完整物理核，请先在宿主机执行 vdb-cpu verify')
+    if os.environ.get("VDB_CPU_MODE") == "shared":
+        return {"db": sorted(mask), "client": sorted(mask)}
+    return {role: ids + [i+32 for i in ids]
+            for role, ids in [('db', base[:db_cores]), ('client', base[db_cores:])]}
+
+
+if __name__ == '__main__':
+    role = sys.argv[1] if len(sys.argv) > 1 else ''
+    if role == 'layout':
+        print(json.dumps(layout()))
+    elif role == 'profile':
+        spec = json.loads(Path(__file__).with_name('controlled.example.json').read_text())
+        spec['server_cpus'] = layout()['db']
+        print(json.dumps(spec, indent=2))
+    elif role in ('db', 'client') and len(sys.argv) >= 3:
+        if role == 'client':
+            os.environ.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1',
+                              FAIR_CH_MAX_THREADS=str(len(layout()['db'])))
+        ids = set(layout()[role])
+        os.sched_setaffinity(0, ids)
+        if os.sched_getaffinity(0) != ids:
+            sys.exit('实际 CPU 亲和性不符')
+        os.execvp(sys.argv[2], sys.argv[2:])
+    else:
+        sys.exit('用法：pin layout | profile | db|client 命令 [参数...]')
